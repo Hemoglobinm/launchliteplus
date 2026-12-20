@@ -1,0 +1,256 @@
+drawer = new FrameLayout(this);
+        drawer.setBackgroundColor(0xF2101216);
+        drawer.setVisibility(View.GONE);
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+
+        searchBox = new EditText(this);
+        searchBox.setHint("Search apps");
+        searchBox.setHintTextColor(0x99FFFFFF);
+        searchBox.setTextColor(Color.WHITE);
+        searchBox.setTextSize(16);
+        searchBox.setSingleLine(true);
+        searchBox.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        searchBox.setBackground(rounded(0x26FFFFFF, dp(24)));
+        searchBox.setPadding(dp(18), 0, dp(18), 0);
+        searchBox.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) { }
+            @Override public void afterTextChanged(Editable e) { filter(e.toString()); }
+        });
+        searchBox.setOnEditorActionListener((v, action, ev) -> {
+            String q = searchBox.getText().toString().trim();
+            if (q.isEmpty()) return true;
+            if (!shown.isEmpty()) {
+                launch(shown.get(0));
+            } else {
+                try {
+                    startActivity(new Intent(Intent.ACTION_VIEW,
+                            Uri.parse("https://www.google.com/search?q=" + Uri.encode(q)))
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                    closeDrawer();
+                } catch (Exception e) {
+                    Toast.makeText(this, "No browser found", Toast.LENGTH_SHORT).show();
+                }
+            }
+            return true;
+        });
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(MATCH, dp(48));
+        slp.setMargins(dp(8), dp(12), dp(8), dp(8));
+        box.addView(searchBox, slp);
+
+        grid = new GridView(this);
+        grid.setNumColumns(4);
+        grid.setVerticalSpacing(dp(6));
+        grid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH);
+        grid.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        grid.setVerticalScrollBarEnabled(false);
+        StateListDrawable sel = new StateListDrawable();
+        sel.addState(new int[]{android.R.attr.state_pressed}, rounded(0x26FFFFFF, dp(16)));
+        sel.addState(new int[]{}, new ColorDrawable(Color.TRANSPARENT));
+        grid.setSelector(sel);
+        adapter = new AppAdapter();
+        grid.setAdapter(adapter);
+        grid.setOnItemClickListener((p, v, pos, id) -> launch(shown.get(pos)));
+        grid.setOnItemLongClickListener((p, v, pos, id) -> {
+            showAppMenu(shown.get(pos));
+            return true;
+        });
+        box.addView(grid, new LinearLayout.LayoutParams(MATCH, 0, 1f));
+
+        drawer.addView(box, new FrameLayout.LayoutParams(MATCH, MATCH));
+        root.addView(drawer, new FrameLayout.LayoutParams(MATCH, MATCH));
+    }
+
+    // ------------------------------------------------------------- app list
+
+    private void loadApps() {
+        final int px = Math.max(dp(52), 48);
+        bg.execute(() -> {
+            PackageManager pm = getPackageManager();
+            Intent q = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+            List<ResolveInfo> ris = pm.queryIntentActivities(q, 0);
+            ArrayList<AppInfo> list = new ArrayList<>();
+            for (ResolveInfo ri : ris) {
+                if (ri.activityInfo == null) continue;
+                String pkg = ri.activityInfo.packageName;
+                if (pkg.equals(getPackageName())) continue;
+                try {
+                    AppInfo a = new AppInfo();
+                    a.label = String.valueOf(ri.loadLabel(pm));
+                    a.lower = a.label.toLowerCase();
+                    a.cn = new ComponentName(pkg, ri.activityInfo.name);
+                    a.id = a.cn.flattenToString();
+                    a.icon = toBitmap(ri.loadIcon(pm), px);
+                    list.add(a);
+                } catch (Throwable ignored) { }
+            }
+            Collections.sort(list, (x, y) -> x.label.compareToIgnoreCase(y.label));
+            ui.post(() -> {
+                allApps.clear();
+                allApps.addAll(list);
+                if (!prefs.contains("dock")) {
+                    dockIds.clear();
+                    dockIds.addAll(defaultDock());
+                    saveDock();
+                }
+                filter(searchBox.getText().toString());
+                refreshDock();
+            });
+        });
+    }
+
+    private Bitmap toBitmap(Drawable d, int px) {
+        Bitmap bm = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888);
+        Canvas c = new Canvas(bm);
+        d.setBounds(0, 0, px, px);
+        d.draw(c);
+        return bm;
+    }
+
+    private void filter(String raw) {
+        String q = raw.trim().toLowerCase();
+        shown.clear();
+        for (AppInfo a : allApps) {
+            if (q.isEmpty() || a.lower.contains(q)) shown.add(a);
+        }
+        adapter.notifyDataSetChanged();
+    }
+
+    private AppInfo findById(String id) {
+        for (AppInfo a : allApps) if (a.id.equals(id)) return a;
+        return null;
+    }
+
+    private ArrayList<String> defaultDock() {
+        ArrayList<String> out = new ArrayList<>();
+        PackageManager pm = getPackageManager();
+        Intent[] probes = {
+                new Intent(Intent.ACTION_DIAL, Uri.parse("tel:")),
+                new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_MESSAGING),
+                new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_BROWSER),
+                new Intent(MediaStore.ACTION_IMAGE_CAPTURE)
+        };
+        for (Intent p : probes) {
+            ResolveInfo ri = pm.resolveActivity(p, PackageManager.MATCH_DEFAULT_ONLY);
+            if (ri == null || ri.activityInfo == null) continue;
+            String pkg = ri.activityInfo.packageName;
+            if (pkg.equals("android")) continue;
+            for (AppInfo a : allApps) {
+                if (a.cn.getPackageName().equals(pkg)) {
+                    if (!out.contains(a.id)) out.add(a.id);
+                    break;
+                }
+            }
+        }
+        return out;
+    }
+
+    // ----------------------------------------------------------------- dock
+
+    private void refreshDock() {
+        dock.removeAllViews();
+        for (String id : dockIds) {
+            final AppInfo a = findById(id);
+            if (a == null) continue;
+            ImageView iv = new ImageView(this);
+            iv.setImageBitmap(a.icon);
+            iv.setPadding(dp(4), dp(4), dp(4), dp(4));
+            iv.setOnClickListener(v -> launch(a));
+            iv.setOnLongClickListener(v -> {
+                showAppMenu(a);
+                return true;
+            });
+            dock.addView(iv, new LinearLayout.LayoutParams(0, MATCH, 1f));
+        }
+    }
+
+    private void saveDock() {
+        prefs.edit().putString("dock", TextUtils.join("|", dockIds)).apply();
+    }
+
+    private void toggleDock(AppInfo a) {
+        if (dockIds.contains(a.id)) {
+            dockIds.remove(a.id);
+        } else if (dockIds.size() >= DOCK_MAX) {
+            Toast.makeText(this, "Dock is full (" + DOCK_MAX + " apps)", Toast.LENGTH_SHORT).show();
+            return;
+        } else {
+            dockIds.add(a.id);
+        }
+        saveDock();
+        refreshDock();
+    }
+
+    // ------------------------------------------------------------- actions
+
+    private void launch(AppInfo a) {
+        try {
+            Intent i = new Intent(Intent.ACTION_MAIN)
+                    .addCategory(Intent.CATEGORY_LAUNCHER)
+                    .setComponent(a.cn)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
+            startActivity(i);
+        } catch (Exception e) {
+            Toast.makeText(this, "Can't open " + a.label, Toast.LENGTH_SHORT).show();
+        }
+        if (drawerOpen) closeDrawer();
+    }
+
+    private void showAppMenu(final AppInfo a) {
+        String[] items = {
+                dockIds.contains(a.id) ? "Remove from dock" : "Add to dock",
+                "App info",
+                "Uninstall"
+        };
+        new AlertDialog.Builder(this).setTitle(a.label).setItems(items, (d, which) -> {
+            String pkg = a.cn.getPackageName();
+            try {
+                if (which == 0) {
+                    toggleDock(a);
+                } else if (which == 1) {
+                    startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.fromParts("package", pkg, null)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                } else {
+                    startActivity(new Intent(Intent.ACTION_DELETE, Uri.fromParts("package", pkg, null)));
+                }
+            } catch (Exception e) {
+                Toast.makeText(this, "Not available for this app", Toast.LENGTH_SHORT).show();
+            }
+        }).show();
+    }
+
+    private void showHomeMenu() {
+        String[] items = {"Change wallpaper", "Reset wallpaper", "Default home app settings"};
+        new AlertDialog.Builder(this).setItems(items, (d, which) -> {
+            if (which == 0) {
+                Intent pick = new Intent(Intent.ACTION_GET_CONTENT);
+                pick.setType("image/*");
+                pick.addCategory(Intent.CATEGORY_OPENABLE);
+                try {
+                    startActivityForResult(Intent.createChooser(pick, "Choose wallpaper"), REQ_WALLPAPER);
+                } catch (Exception e) {
+                    Toast.makeText(this, "No gallery or file app found", Toast.LENGTH_SHORT).show();
+                }
+            } else if (which == 1) {
+                new File(getFilesDir(), "wallpaper.jpg").delete();
+                loadWallpaper();
+            } else {
+                try {
+                    startActivity(new Intent(Settings.ACTION_HOME_SETTINGS));
+                } catch (Exception e) {
+                    startActivity(new Intent(Settings.ACTION_SETTINGS));
+                }
+            }
+        }).show();
+    }
+
+    private void expandNotifications() {
+        try {
+            Object sb = getSystemService("statusbar");
+            Class<?> c = Class.forName("android.app.StatusBarManager");
+            Method m = c.getMethod(Build.VERSION.SDK_INT >= 17 ? "expandNotificationsPanel" : "expand");
+            m.invoke(sb);
+        } catch (Throwable ignored) { }
+    }
