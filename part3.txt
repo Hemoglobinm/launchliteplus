@@ -1,0 +1,255 @@
+// --------------------------------------------------------------- drawer
+
+    private boolean gridAtTop() {
+        if (grid.getChildCount() == 0) return true;
+        return grid.getFirstVisiblePosition() == 0 && grid.getChildAt(0).getTop() >= grid.getPaddingTop();
+    }
+
+    private void openDrawer(boolean focusSearch) {
+        if (drawerOpen) return;
+        drawerOpen = true;
+        searchBox.setText("");
+        int h = root.getHeight() > 0 ? root.getHeight() : getResources().getDisplayMetrics().heightPixels;
+        drawer.setTranslationY(h);
+        drawer.setVisibility(View.VISIBLE);
+        drawer.animate().translationY(0).setDuration(200).start();
+        if (focusSearch) {
+            ui.postDelayed(() -> {
+                if (!drawerOpen) return;
+                searchBox.requestFocus();
+                InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+                if (imm != null) imm.showSoftInput(searchBox, 0);
+            }, 150);
+        }
+    }
+
+    private void closeDrawer() {
+        if (!drawerOpen) return;
+        drawerOpen = false;
+        hideKeyboard();
+        searchBox.clearFocus();
+        drawer.animate().translationY(root.getHeight()).setDuration(180).withEndAction(() -> {
+            if (!drawerOpen) {
+                drawer.setVisibility(View.GONE);
+                searchBox.setText("");
+                grid.setSelection(0);
+            }
+        }).start();
+    }
+
+    private void hideKeyboard() {
+        InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+        if (imm != null) imm.hideSoftInputFromWindow(searchBox.getWindowToken(), 0);
+    }
+
+    // ------------------------------------------------------------ wallpaper
+
+    private void loadWallpaper() {
+        try {
+            File f = new File(getFilesDir(), "wallpaper.jpg");
+            if (f.exists()) {
+                Bitmap bm = BitmapFactory.decodeFile(f.getPath());
+                if (bm != null) {
+                    wallpaperView.setImageBitmap(bm);
+                    return;
+                }
+            }
+        } catch (Throwable ignored) { }
+        wallpaperView.setImageDrawable(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xFF1E2A47, 0xFF4F6FA5, 0xFFE9A98A}));
+    }
+
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req != REQ_WALLPAPER || res != RESULT_OK || data == null || data.getData() == null) return;
+        final Uri uri = data.getData();
+        DisplayMetrics dm = new DisplayMetrics();
+        getWindowManager().getDefaultDisplay().getRealMetrics(dm);
+        float cap = Math.min(1f, 1600f / Math.max(dm.heightPixels, dm.widthPixels));
+        final int tw = Math.round(dm.widthPixels * cap);
+        final int th = Math.round(dm.heightPixels * cap);
+        Toast.makeText(this, "Saving wallpaper...", Toast.LENGTH_SHORT).show();
+        bg.execute(() -> {
+            Bitmap bm = decodeWallpaper(uri, tw, th);
+            boolean ok = false;
+            if (bm != null) {
+                try {
+                    File tmp = new File(getFilesDir(), "wp.tmp");
+                    FileOutputStream fo = new FileOutputStream(tmp);
+                    bm.compress(Bitmap.CompressFormat.JPEG, 90, fo);
+                    fo.close();
+                    ok = tmp.renameTo(new File(getFilesDir(), "wallpaper.jpg"));
+                } catch (Throwable ignored) { }
+            }
+            final boolean saved = ok;
+            final Bitmap shownBm = bm;
+            ui.post(() -> {
+                if (saved) {
+                    wallpaperView.setImageBitmap(shownBm);
+                    Toast.makeText(this, "Wallpaper saved", Toast.LENGTH_SHORT).show();
+                } else {
+                    Toast.makeText(this, "Couldn't use that image", Toast.LENGTH_SHORT).show();
+                }
+            });
+        });
+    }
+
+    private Bitmap decodeWallpaper(Uri uri, int tw, int th) {
+        try {
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            InputStream in = getContentResolver().openInputStream(uri);
+            BitmapFactory.decodeStream(in, null, o);
+            in.close();
+            int s = 1;
+            while (o.outWidth / (s * 2) >= tw && o.outHeight / (s * 2) >= th) s *= 2;
+            o = new BitmapFactory.Options();
+            o.inSampleSize = s;
+            in = getContentResolver().openInputStream(uri);
+            Bitmap src = BitmapFactory.decodeStream(in, null, o);
+            in.close();
+            if (src == null) return null;
+            int rot = exifRotation(uri);
+            if (rot != 0) {
+                Matrix rm = new Matrix();
+                rm.postRotate(rot);
+                Bitmap r = Bitmap.createBitmap(src, 0, 0, src.getWidth(), src.getHeight(), rm, true);
+                if (r != src) src.recycle();
+                src = r;
+            }
+            Bitmap out = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888);
+            float sc = Math.max((float) tw / src.getWidth(), (float) th / src.getHeight());
+            Matrix m = new Matrix();
+            m.postScale(sc, sc);
+            m.postTranslate((tw - src.getWidth() * sc) / 2f, (th - src.getHeight() * sc) / 2f);
+            new Canvas(out).drawBitmap(src, m, new Paint(Paint.FILTER_BITMAP_FLAG));
+            src.recycle();
+            return out;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private int exifRotation(Uri uri) {
+        if (Build.VERSION.SDK_INT < 24) return 0;
+        try {
+            InputStream in = getContentResolver().openInputStream(uri);
+            android.media.ExifInterface ex = new android.media.ExifInterface(in);
+            int o = ex.getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION,
+                    android.media.ExifInterface.ORIENTATION_NORMAL);
+            in.close();
+            switch (o) {
+                case android.media.ExifInterface.ORIENTATION_ROTATE_90: return 90;
+                case android.media.ExifInterface.ORIENTATION_ROTATE_180: return 180;
+                case android.media.ExifInterface.ORIENTATION_ROTATE_270: return 270;
+                default: return 0;
+            }
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    // ------------------------------------------------------------ lifecycle
+
+    private boolean isDefaultHome() {
+        ResolveInfo ri = getPackageManager().resolveActivity(
+                new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME),
+                PackageManager.MATCH_DEFAULT_ONLY);
+        return ri != null && ri.activityInfo != null && getPackageName().equals(ri.activityInfo.packageName);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (!prefs.getBoolean("hinted", false) && !isDefaultHome()) {
+            prefs.edit().putBoolean("hinted", true).apply();
+            Toast.makeText(this, "Press Home, choose LaunchLite, then tap Always", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    @Override
+    protected void onNewIntent(Intent i) {
+        super.onNewIntent(i);
+        if (drawerOpen) closeDrawer();
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (drawerOpen) closeDrawer();
+        // On the home screen, Back does nothing (like a real launcher).
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent ev) {
+        gestures.onTouchEvent(ev);
+        return super.dispatchTouchEvent(ev);
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        try {
+            unregisterReceiver(pkgReceiver);
+        } catch (Exception ignored) { }
+        bg.shutdown();
+    }
+
+    // -------------------------------------------------------------- helpers
+
+    private class AppAdapter extends BaseAdapter {
+        @Override public int getCount() { return shown.size(); }
+        @Override public Object getItem(int i) { return shown.get(i); }
+        @Override public long getItemId(int i) { return i; }
+
+        @Override
+        public View getView(int i, View cv, ViewGroup parent) {
+            View[] h;
+            if (cv == null) {
+                LinearLayout row = new LinearLayout(MainActivity.this);
+                row.setOrientation(LinearLayout.VERTICAL);
+                row.setGravity(Gravity.CENTER_HORIZONTAL);
+                row.setPadding(dp(2), dp(8), dp(2), dp(6));
+                ImageView iv = new ImageView(MainActivity.this);
+                row.addView(iv, new LinearLayout.LayoutParams(dp(52), dp(52)));
+                TextView tv = new TextView(MainActivity.this);
+                tv.setTextColor(Color.WHITE);
+                tv.setTextSize(12);
+                tv.setSingleLine(true);
+                tv.setEllipsize(TextUtils.TruncateAt.END);
+                tv.setGravity(Gravity.CENTER);
+                LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(MATCH, WRAP);
+                tlp.topMargin = dp(4);
+                row.addView(tv, tlp);
+                h = new View[]{iv, tv};
+                row.setTag(h);
+                cv = row;
+            } else {
+                h = (View[]) cv.getTag();
+            }
+            AppInfo a = shown.get(i);
+            ((ImageView) h[0]).setImageBitmap(a.icon);
+            ((TextView) h[1]).setText(a.label);
+            return cv;
+        }
+    }
+
+    static class SearchGlyph extends View {
+        private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        SearchGlyph(Context c) {
+            super(c);
+            p.setColor(0xFF5F6368);
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeCap(Paint.Cap.ROUND);
+        }
+
+        @Override
+        protected void onDraw(Canvas c) {
+            float w = getWidth();
+            p.setStrokeWidth(w * 0.11f);
+            c.drawCircle(w * 0.42f, w * 0.42f, w * 0.32f, p);
+            c.drawLine(w * 0.66f, w * 0.66f, w * 0.9f, w * 0.9f, p);
+        }
+    }
+}
